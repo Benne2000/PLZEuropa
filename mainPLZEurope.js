@@ -4088,7 +4088,7 @@
         this._bindGeoLayerClicks(land);
         this._bindLabelUpdates();
         this._drawCountryBorder(land, geoData);
-        this._applyDetailVisibility();   // in Vorschau/Übersicht sofort ausblenden
+        this._applyDetailVisibility(!!this._activeFilter);   // Vorschau: ausblenden; Erhebung aktiv: einblenden
         this._distanceCacheNLKey = null;   // neue Polygone → Distanz-Cache neu
       } catch (err) {
         console.error(`[PLZ-Widget] GeoJSON ${land}:`, err);
@@ -4260,14 +4260,16 @@
     // damit die Karte nicht als graues Punktraster erscheint — sichtbar sind
     // dann nur die sauberen Ländergrenzen (+ Vorschau-Pins). Die Layer bleiben
     // im Cache; nur ihre Karten-Zugehörigkeit wird umgeschaltet.
-    _applyDetailVisibility() {
+    _applyDetailVisibility(force = false) {
       if (!this.map || !this._geoLayerByLand) return;
       let zoom;
       try { zoom = this.map.getZoom(); } catch (e) { zoom = PLZ_MIN_ZOOM; }
       // Primär an der aktiven Erhebung festgemacht (die Vorschau/Home-Ansicht
       // ist der gemeldete Fall): ohne Filter → PLZ-Flächen aus. Der Zoom dient
       // nur als zusätzliche Untergrenze für extremes Herauszoomen.
-      const show = !!this._activeFilter && zoom >= PLZ_MIN_ZOOM;
+      // force: beim Aktivieren einer Erhebung sofort einblenden, auch wenn die
+      // Karte noch auf Europa-Zoom steht — der Zoom auf die Erhebung folgt erst.
+      const show = !!this._activeFilter && (force || zoom >= PLZ_MIN_ZOOM);
       for (const layer of this._geoLayerByLand.values()) {
         const on = this.map.hasLayer(layer);
         if (show && !on)      { try { layer.addTo(this.map); } catch (e) {} }
@@ -6042,7 +6044,10 @@
 
     _triggerSweepAnimation() {
       if (!this._geoLayer) return;
-      const container = this._geoLayer.getPane?.() || this._geoLayer._map?.getPanes?.()?.overlayPane;
+      // Layer kann (Level-of-Detail, Europa-Zoom) gerade NICHT auf der Karte
+      // liegen → getPane() würde mit _map=null werfen und render() abbrechen.
+      const container = (this._geoLayer._map && this._geoLayer.getPane?.())
+        || this.map?.getPanes?.()?.overlayPane;
       if (!container) return;
 
       // Bestehender Fade: Pane geht kurz auf 0.1 → 1.0, damit der
@@ -9196,7 +9201,7 @@
       // Neuer Erhebungskontext → alten Vergleich verwerfen (A/B wären veraltet).
       this._clearCompareState();
       // Erhebung aktiv → PLZ-Flächen wieder einblenden (Level-of-Detail).
-      this._applyDetailVisibility();
+      this._applyDetailVisibility(true);
       // Filter-Maske einklappen — _activeFilter muss vorher gesetzt sein
       this._setFilterFieldsCollapsed(true);
       // Kurze Attention-Animation auf dem Toggle-Button
