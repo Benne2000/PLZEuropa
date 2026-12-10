@@ -286,6 +286,32 @@
   const PLZ_MIN_ZOOM     = 6;
 
   const isNull = v => v == null || NULL_TOKENS.has(v);
+  // Koordinaten aus BW robust lesen. SAP/BW formatiert negative Zahlen oft mit
+  // NACHGESTELLTEM Minus ("3.7038-") und je nach Locale mit Dezimal-Komma
+  // ("3,7038-"). parseFloat("3.7038-") liefert +3.7038 — das Minus geht still
+  // verloren. Betrifft alle Orte westlich von Greenwich (Spanien!).
+  const parseCoord = (v) => {
+    if (v == null) return NaN;
+    if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
+    let s = String(v).trim().replace(/\s+/g, '');
+    if (!s) return NaN;
+    let neg = false;
+    if (s.endsWith('-')) { neg = true; s = s.slice(0, -1); }
+    if (s.startsWith('-')) { neg = !neg; s = s.slice(1); }
+    else if (s.startsWith('+')) s = s.slice(1);
+    // Dezimaltrenner: Komma → Punkt. Tausendertrenner kommen bei Grad nicht vor.
+    if (s.includes(',') && !s.includes('.')) s = s.replace(',', '.');
+    else if (s.includes(',') && s.includes('.')) s = s.replace(/\./g, '').replace(',', '.');
+    if (!/^\d+(\.\d+)?$/.test(s)) return NaN;
+    const n = Number(s);
+    return neg ? -n : n;
+  };
+  // Koordinate einer Row: erst Label, dann ID als Fallback.
+  const rowCoord = (row, key) => {
+    const f = row?.[key];
+    const a = parseCoord(f?.label);
+    return Number.isFinite(a) ? a : parseCoord(f?.id);
+  };
   // BW liefert eine Aggregat-/Ergebniszeile (Label "Ergebnis"/"Result" bzw.
   // @TotalMembers) auf der Erhebungsnummer. Gültige Nummern sind rein numerisch
   // ("0" = laufendes Jahr, sonst lange Ziffernfolgen). Alles andere ist ein
@@ -3313,6 +3339,19 @@
       }
     }
 
+    // SAC ruft dies, wenn das Widget seine Größe ändert (auch beim ersten
+    // Layout: Widgets starten oft mit 0×0). Ohne invalidateSize rechnet
+    // Leaflet Ausschnitt und Kacheln für die alte Größe → Startansicht falsch.
+    onCustomWidgetResize() {
+      if (!this.map) return;
+      if (this._resizeTimer) this._clearTimeout(this._resizeTimer);
+      this._resizeTimer = this._setTimeout(() => {
+        this._resizeTimer = null;
+        try { this.map.invalidateSize({ animate: false }); } catch (e) { return; }
+        if (!this._activeFilter) this._fitEurope();
+      }, 120);
+    }
+
     // SAC ruft dies bei Property-Änderungen (z.B. Sprache aus dem Builder-Panel).
     onCustomWidgetAfterUpdate(changed) {
       if (changed && Object.prototype.hasOwnProperty.call(changed, 'language')) {
@@ -3459,6 +3498,36 @@
     // ── Länder-Helfer (Europäisierung) ─────────────────────────────────
     // Composite-Key aus Land + PLZ — eindeutig über Grenzen hinweg.
     _plzKey(land, plz) { return (land || DEFAULT_LAND) + ':' + plz; }
+
+    // ── Zeilen-Merkmale (Performance) ──────────────────────────────────
+    // Land, PLZ, PLZ-Schlüssel, NL, Kategorie und Warengruppe einer BW-Zeile
+    // hängen NUR an der Zeile selbst — nie an Filtern oder Modus. Früher wurden
+    // sie in jedem Aggregations-Durchlauf (5 pro Klick) neu berechnet, mit
+    // vielen temporären Strings (→ ~25 % Garbage-Collection). Jetzt einmal je
+    // Zeile berechnet und als nicht-aufzählbare Eigenschaft gemerkt.
+    _rowMeta(row) {
+      let m = row.__pm;
+      if (m) return m;
+      if (this._metaWM) { m = this._metaWM.get(row); if (m) return m; }
+      const land  = this._landOfRow(row);
+      const pf    = row['dimension_plz_0'];
+      const bare  = this._normalizePLZ(pf?.id ?? pf?.raw, land);
+      const valid = !!(bare && !this._isAggregatePlz(bare));
+      const qRaw  = row['dimension_plz_quelle_0']?.id;
+      m = {
+        land, bare, valid,
+        plz:   valid ? this._plzKey(land, bare) : null,
+        nl:    row['dimension_niederlassung_0']?.id?.trim() || '',
+        cat:   mapUmsatzQuelle(qRaw),
+        isErh: String(qRaw ?? '').trim().toUpperCase() === 'ERHEBUNG',
+        hwg:   mapHwg(row['dimension_hwg_0']?.id),
+        bgk:   null,   // Bon-Gruppenschlüssel, bei Bedarf (s. prepareUmsatzPLZWerte)
+      };
+      // Eingefrorene Objekte (falls SAC das je tut) → WeakMap statt Property.
+      if (Object.isExtensible(row)) Object.defineProperty(row, '__pm', { value: m });
+      else (this._metaWM ||= new WeakMap()).set(row, m);
+      return m;
+    }
 
     // Land einer BW-Row — abgeleitet aus BERHEBEHT (Land oder GF-Bereich).
     _landOfRow(row) {
@@ -3936,8 +4005,8 @@
       this.nlKoordinaten = {};
       for (const row of rows) {
         const nl  = row['dimension_niederlassung_0']?.id?.trim();
-        const lat = parseFloat(row['dimension_Lat_0']?.label);
-        const lon = parseFloat(row['dimension_lon_0']?.label);
+        const lat = rowCoord(row, 'dimension_Lat_0');
+        const lon = rowCoord(row, 'dimension_lon_0');
         if (!nl || isNaN(lat) || isNaN(lon)) continue;
         this.Niederlassung[nl] = row['dimension_niederlassung_0']?.label?.trim() || nl;
         this.nlKoordinaten[nl] = { lat, lon };
@@ -4144,12 +4213,7 @@
           this._borderLayerByLand.set(land, lyr);
         }
         // Nur im Hauptmenü auf Europa zoomen (nicht über eine aktive Erhebung)
-        if (!this._activeFilter) {
-          try {
-            const b = this._borderGroup.getBounds();
-            if (b && b.isValid()) this.map.fitBounds(b, { padding: [20, 20] });
-          } catch (e) { /* swallow */ }
-        }
+        if (!this._activeFilter) this._fitEurope();
       }).catch(() => {});
     }
 
@@ -4550,13 +4614,37 @@
     }
 
     zoomToFilteredPLZ() {
-      if (!this.map || !this._layerByPLZ || !this.plzImRadius || this.plzImRadius.size === 0) return;
-      const bounds = L.latLngBounds([]);
-      this.plzImRadius.forEach(plz => {
-        const layer = this._layerByPLZ[plz];
-        if (layer) { const lb = layer.getBounds?.(); if (lb) bounds.extend(lb); }
-      });
-      if (bounds.isValid()) this.map.fitBounds(bounds, { padding: [30, 30], maxZoom: 12 });
+      if (!this.map || !this._layerByPLZ) return;
+      // 1) PLZ im Radius  2) sonst alle PLZ mit Daten  3) sonst das Land der
+      // Erhebung. Vorher gab es ohne PLZ im Radius (z.B. NL-Koordinate falsch)
+      // gar keinen Zoom — die Karte blieb auf der Übersicht stehen.
+      const fit = (keys) => {
+        const bounds = L.latLngBounds([]);
+        for (const plz of keys) {
+          const lb = this._layerByPLZ[plz]?.getBounds?.();
+          if (lb && lb.isValid()) bounds.extend(lb);
+        }
+        if (!bounds.isValid()) return false;
+        this.map.fitBounds(bounds, { padding: [30, 30], maxZoom: 12 });
+        return true;
+      };
+      if (this.plzImRadius?.size > 0 && fit(this.plzImRadius)) return;
+      if (this.filteredPLZWerte && fit(Object.keys(this.filteredPLZWerte))) return;
+      const land = this._erhebungLand?.[this._activeFilter?.erhID] || DEFAULT_LAND;
+      const cfg = COUNTRY_CONFIG[land];
+      if (cfg) this.map.setView(cfg.center, cfg.zoom);
+    }
+
+    // Übersicht: alle Länder einpassen (borders.geojson, inkl. Spanien).
+    // Fallback, solange die Grenzen noch nicht geladen sind: Länder-Zentren.
+    _fitEurope() {
+      if (!this.map) return;
+      try {
+        const b = this._borderGroup?.getBounds?.();
+        if (b && b.isValid()) { this.map.fitBounds(b, { padding: [20, 20] }); return; }
+      } catch (e) { /* swallow */ }
+      const pts = Object.values(COUNTRY_CONFIG).map(c => c.center);
+      this.map.fitBounds(L.latLngBounds(pts), { padding: [60, 60] });
     }
 
     // ── Tabellen-Rendering ─────────────────────────────────────────────
@@ -4658,7 +4746,7 @@
     // True, wenn die Umsatzherkunft einer Zeile zu den aktiven Kategorien zählt.
     // Kategorielose Zeilen (z.B. reine Aggregate) nur bei inaktivem Filter.
     _rowCategoryActive(row) {
-      const cat = mapUmsatzQuelle(row['dimension_plz_quelle_0']?.id);
+      const cat = this._rowMeta(row).cat;
       if (cat == null) return this._noCategoryNarrowing();
       return this.activeCategories ? this.activeCategories.has(cat) : true;
     }
@@ -4673,11 +4761,11 @@
       const data    = this.filteredData;
       for (let i = 0, len = data.length; i < len; i++) {
         const row = data[i];
-        const nl  = row['dimension_niederlassung_0']?.id?.trim();
+        const nl  = this._rowMeta(row).nl;
         if (hasNL && !selNLs.has(nl)) continue;
         // NEU: Streuverlust folgt dem Kategorie-Filter (zusätzlich zum NL-Filter).
         if (!this._rowCategoryActive(row)) continue;
-        const __land = this._landOfRow(row); const __bare = this._normalizePLZ(row['dimension_plz_0']?.id ?? row['dimension_plz_0']?.raw, __land); const plz = (__bare && !this._isAggregatePlz(__bare)) ? this._plzKey(__land, __bare) : null;
+        const __m = this._rowMeta(row); const __land = __m.land; const __bare = __m.bare; const plz = __m.plz;
         if (!plz) continue;
         // Bug-Fix B38: PLZ='00000' sind Stammdaten-Aggregate ohne PLZ-Zuordnung.
         // Die als Streuverlust zu zählen würde den Anteil künstlich aufblähen.
@@ -5197,9 +5285,22 @@
       // in connectedCallback registriert (siehe Bug 17 Fix). Doppel-Setup
       // wäre redundant.
 
+      // Performance/Bedienung: Neuberechnung NICHT synchron im Klick-Handler.
+      // 1) Der Browser zeichnet zuerst den neuen Button-Zustand (sofortiges
+      //    Feedback), erst danach wird gerechnet.
+      // 2) Mehrere schnelle Klicks (z. B. 3 Warengruppen nacheinander) lösen nur
+      //    EINE Neuberechnung mit dem Endzustand aus statt drei hintereinander.
       const refreshMapAndPopup = () => {
-        this._refreshAll();
-        this._rerenderActivePopup();
+        if (this._refreshQueued) return;
+        this._refreshQueued = true;
+        const run = () => {
+          this._refreshQueued = false;
+          if (this.isConnected === false) return;   // Widget inzwischen entladen
+          this._refreshAll();
+          this._rerenderActivePopup();
+        };
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(run, 0));
+        else setTimeout(run, 0);
       };
 
       // WK-Modus
@@ -6247,7 +6348,7 @@
         const row = data[i];
         const nl  = row['dimension_niederlassung_0']?.id?.trim();
         if (selNLs.size > 0 && !selNLs.has(nl)) continue;
-        const __land = this._landOfRow(row); const __bare = this._normalizePLZ(row['dimension_plz_0']?.id, __land); const plz = (__bare && !this._isAggregatePlz(__bare)) ? this._plzKey(__land, __bare) : null;
+        const __m = this._rowMeta(row); const __land = __m.land; const __bare = __m.bare; const plz = __m.plz;
         // Bug PLZ3 Fix: '00000' = Stammdaten-Aggregat ohne echte PLZ-Zuordnung.
         // Sonst landet das in filteredPLZs und verfälscht alle abgeleiteten
         // Aggregate (computeWKKennwerte etc.).
@@ -7281,7 +7382,23 @@
     }
 
     // ── Erhebungs-Info (NL-Tabelle) ────────────────────────────────────
+    // Identität der aktiven Zeilen-Arrays (aus _erhebungIndex) — ändert sich bei
+    // neuem Datenstand, anderer Erhebung/Nummer oder Multi-Auswahl.
+    _erhInfoSig() {
+      const list = (this._activeErhebungen && this._activeErhebungen.length)
+        ? this._activeErhebungen : (this._activeFilter ? [this._activeFilter] : []);
+      return list.map(({ erhID, jahr, nummer }) => this._getErhebungRows(erhID, jahr, nummer));
+    }
+    _erhInfoSigMatches() {
+      const a = this._erhInfoLastSig, b = this._erhInfoSig();
+      if (!a || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (a[i] !== b[i] || a[i].length !== this._erhInfoLastLens[i]) return false;
+      return true;
+    }
     prepareErhebungsInfo() {
+      this._erhInfoDirty = false;
+      this._erhInfoLastSig = this._erhInfoSig();
+      this._erhInfoLastLens = this._erhInfoLastSig.map(r => r.length);
       this.erhebungsInfo = {};
       this._nlErhebungNur00000 = new Set();
       if (!this._activeFilter) return;
@@ -7300,21 +7417,20 @@
       // Welcher NL gehört zu welcher Erhebung? Wichtig für UI-Gruppierung.
       const nlToErh = {};
       for (const row of erhData) {
-        const nl = row['dimension_niederlassung_0']?.id?.trim();
+        const __pm0 = this._rowMeta(row);
+        const nl = __pm0.nl;
         if (!nl) continue;
-        if (String(row['dimension_plz_quelle_0']?.id ?? '').trim().toUpperCase() === 'ERHEBUNG') {
+        if (__pm0.isErh) {
           const ist = Number(row['value_ums_erhebung_0']?.raw) || 0;
           if (ist !== 0) {
-            const l0 = this._landOfRow(row);
-            const b0 = this._normalizePLZ(row['dimension_plz_0']?.id ?? row['dimension_plz_0']?.raw, l0);
-            if (b0 && !this._isAggregatePlz(b0)) erhIstValid[nl] = (erhIstValid[nl] || 0) + ist;
+            if (__pm0.valid) erhIstValid[nl] = (erhIstValid[nl] || 0) + ist;
             else                                 erhIst00000[nl] = (erhIst00000[nl] || 0) + ist;
           }
         }
         // NEU: Übersichts-Tabelle folgt dem Kategorie-Filter. Zeilen abgewählter
         // Umsatzherkünfte zählen weder in Gesamt noch in die Erfassungsquote.
         if (!this._rowCategoryActive(row)) continue;
-        const __land = this._landOfRow(row); const __bare = this._normalizePLZ(row['dimension_plz_0']?.id ?? row['dimension_plz_0']?.raw, __land); const __valid = !!(__bare && !this._isAggregatePlz(__bare));
+        const __m = this._rowMeta(row); const __land = __m.land; const __bare = __m.bare; const __valid = __m.valid;
         const uJ = row['value_hr_n_umsatz_0']?.raw ?? 0;
         const uE = row['value_ums_erhebung_0']?.raw ?? 0;
         jahresumsatz[nl]  ||= 0;
@@ -7354,6 +7470,7 @@
     }
 
     renderErhebungsInfoTable() {
+      if (this._erhInfoDirty) this.prepareErhebungsInfo();
       const container = this.$('nl-info-container');
       if (!container) return;
       container.innerHTML = '';
@@ -7799,6 +7916,7 @@
       if (!rows.length) return;
 
       const safe = (x) => {
+        if (typeof x === 'number') return Number.isFinite(x) ? x : 0;   // Normalfall: SAC liefert Zahlen
         if (x == null) return 0;
         if (typeof x === 'string') x = x.replace(/\./g, '').replace(',', '.');
         const n = Number(x);
@@ -7823,13 +7941,14 @@
       const F_ZUS = isHochger ? 'value_zusatz_hoch_0' : 'value_zusatz_ist_0';   // BPROZUSH  | BUMPROBZ
 
       for (const row of rows) {
-        const nl = row['dimension_niederlassung_0']?.id?.trim();
+        const __m = this._rowMeta(row);
+        const nl = __m.nl;
         if (this._selectedNLs?.size > 0 && !this._selectedNLs.has(nl)) continue;
-        const __land = this._landOfRow(row); const __bare = this._normalizePLZ(row['dimension_plz_0']?.id ?? row['dimension_plz_0']?.raw, __land); const plz = (__bare && !this._isAggregatePlz(__bare)) ? this._plzKey(__land, __bare) : null;
+        const __land = __m.land; const __bare = __m.bare; const plz = __m.plz;
         if (!plz || plz === '00000') continue;
         if (!aggregated[plz]) {
           aggregated[plz] = {
-            _hhValues: [], _kkValues: [],
+            _hhSum: 0, _hhN: 0, _kkSum: 0, _kkN: 0,
             umsatz: 0, ra: 0, onlineshop: 0, pluscard: 0,
             umsatzWerbung: 0, raWerbung: 0, onlineshopWerbung: 0, pluscardWerbung: 0,
             umsatzZusatz: 0,  raZusatz: 0,  onlineshopZusatz: 0,  pluscardZusatz: 0,
@@ -7845,10 +7964,10 @@
         // Stammdaten sind auf JEDER Zeile (Quelle × HWG) wiederholt. HH/Kaufkraft
         // via Ø, Werbeverweigerer via max → robust gegen die Wiederholung.
         const hh = parseHH(row['value_haushalte_0']?.raw);
-        if (hh > 0) v._hhValues.push(hh);
+        if (hh > 0) { v._hhSum += hh; v._hhN++; }
         v.werbeverweigerer   = Math.max(v.werbeverweigerer, safe(row['value_werbeverweigerer_0']?.raw));
         const kk = safe(row['value_kaufkraft_0']?.raw);
-        if (kk > 0) v._kkValues.push(kk);
+        if (kk > 0) { v._kkSum += kk; v._kkN++; }
         // Auflage hängt weder an Umsatzherkunft noch an HWG, steht also auf
         // jeder Zeile einer (PLZ, NL) gleich → je NL einmal (Max), dann über
         // die NLs summieren (Doppelbestreuung = zwei Prospekte).
@@ -7856,10 +7975,10 @@
         const nlA = nl || '';
         if (aufl > (v._auflByNL.get(nlA) || 0)) v._auflByNL.set(nlA, aufl);
 
-        const cat  = mapUmsatzQuelle(row['dimension_plz_quelle_0']?.id);
+        const cat  = __m.cat;
         if (!cat) continue; // unbekannte/aggregierte Herkunft → nicht einbuchen
-        const nlId = row['dimension_niederlassung_0']?.id?.trim() || '';
-        const hwg  = mapHwg(row['dimension_hwg_0']?.id);
+        const nlId = __m.nl;
+        const hwg  = __m.hwg;
         const bons = safe(row['value_kd_erhebung_0']?.raw);
         const ist  = safe(row['value_ums_erhebung_0']?.raw);
 
@@ -7873,7 +7992,7 @@
         // (BONS_HWG_AGG). Vorher zählte nur die ERSTE HWG-Zeile → viel zu
         // wenige Kunden und ein absurd hoher Ø-Bon. Ohne HWG in der Query gibt
         // es genau eine Zeile je Gruppe → identisch zu vorher.
-        const gk = this._bonGroupKey(row);
+        const gk = (__m.bgk ??= this._bonGroupKey(row));
         let acc = v._kdAcc.get(gk);
         if (!acc) { acc = { cat, sum: 0, max: 0 }; v._kdAcc.set(gk, acc); }
         acc.sum += bons;
@@ -7900,9 +8019,11 @@
 
       // Durchschnitte berechnen, Per-Household-Werte ableiten
       for (const v of Object.values(aggregated)) {
-        v.haushalte      = v._hhValues.length > 0 ? v._hhValues.reduce((a, b) => a + b, 0) / v._hhValues.length : 0;
-        v.kaufkraftIndex = v._kkValues.length > 0 ? v._kkValues.reduce((a, b) => a + b, 0) / v._kkValues.length : 0;
-        delete v._hhValues; delete v._kkValues;
+        // Ø über laufende Summe/Anzahl statt Wert-Arrays (spart je Zeile eine
+        // Array-Erweiterung → weniger Speicher/GC). Ergebnis identisch.
+        v.haushalte      = v._hhN > 0 ? v._hhSum / v._hhN : 0;
+        v.kaufkraftIndex = v._kkN > 0 ? v._kkSum / v._kkN : 0;
+        delete v._hhSum; delete v._hhN; delete v._kkSum; delete v._kkN;
         // Kunden je Gruppe finalisieren und auf Kategorie/Gesamt verbuchen.
         for (const [gk, acc] of v._kdAcc) {
           const tot = this._hwgTotalBons?.get(gk);
@@ -8089,7 +8210,7 @@
 
       for (let i = 0, len = data.length; i < len; i++) {
         const row = data[i];
-        const __land = this._landOfRow(row); const __bare = this._normalizePLZ(row['dimension_plz_0']?.id ?? row['dimension_plz_0']?.raw, __land); const plz = (__bare && !this._isAggregatePlz(__bare)) ? this._plzKey(__land, __bare) : null;
+        const __m = this._rowMeta(row); const __land = __m.land; const __bare = __m.bare; const plz = __m.plz;
         // Bug-Fix B38: '00000' ist Stammdaten-Aggregat ohne PLZ-Zuordnung.
         // Vorher: || '00000' als Fallback → Stammdaten landeten in den Buckets
         // und wären ohne Radius-Filter in aggregated[] gelandet (falsche WK%).
@@ -8097,7 +8218,7 @@
         const umsatz   = row['value_hr_n_umsatz_0']?.raw ?? 0;
         const hzKosten = row['value_hz_kosten_0']?.raw   ?? 0;
         const hzFlag   = row['dimension_hzflag_0']?.id?.trim() === 'X';
-        const nl       = row['dimension_niederlassung_0']?.id?.trim();
+        const nl       = __m.nl;
         const nlPassed = !hasNLFilter || selNLs.has(nl);
 
         // Bucket 1: komplett ungefiltert — für isHZ/hzKosten-Fallback
@@ -8255,7 +8376,7 @@
         for (let i = 0, len = rows.length; i < len; i++) {
           const row = rows[i];
           if (row['dimension_hzflag_0']?.id?.trim() !== 'X') continue;
-          const __land = this._landOfRow(row); const __bare = this._normalizePLZ(row['dimension_plz_0']?.id ?? row['dimension_plz_0']?.raw, __land); const plz = (__bare && !this._isAggregatePlz(__bare)) ? this._plzKey(__land, __bare) : null;
+          const __m = this._rowMeta(row); const __land = __m.land; const __bare = __m.bare; const plz = __m.plz;
           if (!plz || plz === '00000') continue;
           if (!plzToErhSet[plz]) plzToErhSet[plz] = new Set();
           plzToErhSet[plz].add(e.erhID);
@@ -8299,7 +8420,7 @@
         }
       }
       for (const row of fremdRows) {
-        const __land = this._landOfRow(row); const __bare = this._normalizePLZ(row['dimension_plz_0']?.id ?? row['dimension_plz_0']?.raw, __land); const plz = (__bare && !this._isAggregatePlz(__bare)) ? this._plzKey(__land, __bare) : null;
+        const __m = this._rowMeta(row); const __land = __m.land; const __bare = __m.bare; const plz = __m.plz;
         if (!plz || !aktHZPLZs.has(plz)) continue;
         const rErh = row['dimension_erhebung_0']?.id?.trim();
         const rNL  = row['dimension_niederlassung_0']?.id?.trim();
@@ -8311,7 +8432,7 @@
       // Eigene NL-Kontribution zu ohnehin-internen Critical-PLZs hinzufügen
       if (this.filteredData) {
         for (const row of this.filteredData) {
-          const __land = this._landOfRow(row); const __bare = this._normalizePLZ(row['dimension_plz_0']?.id ?? row['dimension_plz_0']?.raw, __land); const plz = (__bare && !this._isAggregatePlz(__bare)) ? this._plzKey(__land, __bare) : null;
+          const __m = this._rowMeta(row); const __land = __m.land; const __bare = __m.bare; const plz = __m.plz;
           if (!plz) continue;
           if (row['dimension_hzflag_0']?.id?.trim() !== 'X') continue;
           const nl = row['dimension_niederlassung_0']?.id?.trim();
@@ -8336,7 +8457,12 @@
       // gerade sichtbar ist (die Kategorie-Toggles liegen im Karten-Panel und
       // sind auch im Übersichts-Reiter erreichbar).
       // Flags an den NL-Markern hängen ebenfalls daran → immer neu berechnen.
-      this.prepareErhebungsInfo();
+      // Performance: die Übersichts-Kennzahlen (ein kompletter Datendurchlauf)
+      // werden nur berechnet, wenn die Übersicht sichtbar ist — sonst erst
+      // beim Öffnen (renderErhebungsInfoTable). Das Flag-Set hängt nur an den
+      // aktiven Zeilen, nicht an der Kategorie → nur neu, wenn die sich ändern.
+      if (this._sidebarView === 'overview' || !this._erhInfoSigMatches()) this.prepareErhebungsInfo();
+      else this._erhInfoDirty = true;
       this._refreshNLWarnIcons();
       if (this._sidebarView === 'overview') this.renderErhebungsInfoTable();
       // Offene Popups aktualisiert _rerenderActivePopup() (wird direkt nach
@@ -8362,7 +8488,7 @@
       const availHwgs = new Set();
       for (let i = 0, len = filteredData.length; i < len; i++) {
         const row = filteredData[i];
-        const __land = this._landOfRow(row); const __bare = this._normalizePLZ(row['dimension_plz_0']?.id, __land); const plz = (__bare && !this._isAggregatePlz(__bare)) ? this._plzKey(__land, __bare) : null;
+        const __m = this._rowMeta(row); const __land = __m.land; const __bare = __m.bare; const plz = __m.plz;
         landTally[__land] = (landTally[__land] || 0) + 1;
         // Verfügbare Kategorien: eine Umsatzherkunft gilt als vorhanden, sobald
         // sie mit Bons ODER Umsatz auftaucht.
@@ -8389,8 +8515,8 @@
             NL[nlKey] = labelHere || prevNL[nlKey] || nlKey;
           }
           if (!nlK[nlKey]) {
-            const lat = parseFloat(row['dimension_Lat_0']?.label);
-            const lon = parseFloat(row['dimension_lon_0']?.label);
+            const lat = rowCoord(row, 'dimension_Lat_0');
+            const lon = rowCoord(row, 'dimension_lon_0');
             if (!isNaN(lat) && !isNaN(lon)) nlK[nlKey] = { lat, lon };
           }
         }
@@ -8905,8 +9031,8 @@
           if (!erhID) continue;
           for (const row of rows) {
             const nl  = row['dimension_niederlassung_0']?.id?.trim();
-            const lat = parseFloat(row['dimension_Lat_0']?.label);
-            const lon = parseFloat(row['dimension_lon_0']?.label);
+            const lat = rowCoord(row, 'dimension_Lat_0');
+            const lon = rowCoord(row, 'dimension_lon_0');
             if (!nl || isNaN(lat) || isNaN(lon)) continue;
             (nlByErh[erhID] ||= {});
             if (!nlByErh[erhID][nl]) nlByErh[erhID][nl] = { lat, lon };
@@ -10054,7 +10180,7 @@
       this.renderDataTableFromEntries([]);
       const box = this.$('streuverlust-box');
       if (box) box.innerHTML = '';
-      this.map?.setView([51.2, 12.5], 6);
+      this._fitEurope();
       // Borders-First: PLZ-GeoJSONs freigeben, nur Grenzen + Europa zeigen.
       this._unloadUnusedLands(new Set());
       this._showAllBorders();
